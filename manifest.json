@@ -1,0 +1,10 @@
+{
+  "id": "obsidian-to-supernote",
+  "name": "Send to Supernote",
+  "version": "1.0.0",
+  "minAppVersion": "1.0.0",
+  "description": "Export any Obsidian note as a PDF to your locally-synced Supernote folder.",
+  "author": "Sean Baugh",
+  "authorUrl": "",
+  "isDesktopOnly": true
+}
