@@ -3,6 +3,7 @@ import {
 	Editor,
 	MarkdownView,
 	Menu,
+	Modal,
 	Notice,
 	Plugin,
 	PluginSettingTab,
@@ -187,6 +188,65 @@ async function markdownToPdf(markdownContent: string): Promise<Uint8Array> {
 	return doc.output("arraybuffer") as unknown as Uint8Array;
 }
 
+// ─── Confirmation Modal ───────────────────────────────────────────────────────
+
+class ResendModal extends Modal {
+	private date: string;
+	private onConfirm: () => void;
+
+	constructor(app: App, date: string, onConfirm: () => void) {
+		super(app);
+		this.date = date;
+		this.onConfirm = onConfirm;
+	}
+
+	onOpen() {
+		const { contentEl } = this;
+		contentEl.createEl("h3", { text: "Already sent to Supernote" });
+		contentEl.createEl("p", {
+			text: `This note was previously sent on ${this.date}. Send again and overwrite the PDF on Supernote?`,
+		});
+
+		const buttonRow = contentEl.createDiv({ cls: "modal-button-container" });
+
+		const cancelBtn = buttonRow.createEl("button", { text: "Cancel" });
+		cancelBtn.addEventListener("click", () => this.close());
+
+		const confirmBtn = buttonRow.createEl("button", { text: "Send again", cls: "mod-cta" });
+		confirmBtn.addEventListener("click", () => {
+			this.close();
+			this.onConfirm();
+		});
+	}
+
+	onClose() {
+		this.contentEl.empty();
+	}
+}
+
+// ─── Frontmatter helpers ──────────────────────────────────────────────────────
+
+const SENT_PROP = "sent_to_supernote";
+
+/**
+ * Returns the value of `sent_to_supernote` from frontmatter, or null if absent.
+ */
+function getSentDate(app: App, file: TFile): string | null {
+	const cache = app.metadataCache.getFileCache(file);
+	const val = cache?.frontmatter?.[SENT_PROP];
+	return val ? String(val) : null;
+}
+
+/**
+ * Writes or updates the `sent_to_supernote` frontmatter property using
+ * Obsidian's vault API so it shows up correctly in Properties.
+ */
+async function markAsSent(app: App, file: TFile, date: string): Promise<void> {
+	await app.fileManager.processFrontMatter(file, (fm) => {
+		fm[SENT_PROP] = date;
+	});
+}
+
 // ─── Main Plugin ─────────────────────────────────────────────────────────────
 
 export default class SupernoteExportPlugin extends Plugin {
@@ -216,9 +276,10 @@ export default class SupernoteExportPlugin extends Plugin {
 		this.registerEvent(
 			this.app.workspace.on("editor-menu", (menu: Menu, _editor: Editor, view: MarkdownView) => {
 				if (view.file) {
+					const sentDate = getSentDate(this.app, view.file);
 					menu.addItem((item) => {
 						item
-							.setTitle("Send to Supernote")
+							.setTitle(sentDate ? `Re-send to Supernote` : "Send to Supernote")
 							.setIcon("send")
 							.onClick(() => this.exportFile(view.file!));
 					});
@@ -230,9 +291,10 @@ export default class SupernoteExportPlugin extends Plugin {
 		this.registerEvent(
 			this.app.workspace.on("file-menu", (menu: Menu, file: TAbstractFile) => {
 				if (file instanceof TFile && file.extension === "md") {
+					const sentDate = getSentDate(this.app, file);
 					menu.addItem((item) => {
 						item
-							.setTitle("Send to Supernote")
+							.setTitle(sentDate ? `Re-send to Supernote` : "Send to Supernote")
 							.setIcon("send")
 							.onClick(() => this.exportFile(file));
 					});
@@ -259,6 +321,17 @@ export default class SupernoteExportPlugin extends Plugin {
 			return;
 		}
 
+		// Check if already sent — prompt for confirmation if so
+		const sentDate = getSentDate(this.app, file);
+		if (sentDate) {
+			new ResendModal(this.app, sentDate, () => this.doExport(file, destDir)).open();
+			return;
+		}
+
+		await this.doExport(file, destDir);
+	}
+
+	private async doExport(file: TFile, destDir: string) {
 		try {
 			// Read note content
 			let content = await this.app.vault.read(file);
@@ -277,6 +350,10 @@ export default class SupernoteExportPlugin extends Plugin {
 			const outputPath = path.join(destDir, outputFilename);
 
 			fs.writeFileSync(outputPath, Buffer.from(pdfBytes));
+
+			// Record the export date in frontmatter
+			const today = new Date().toISOString().split("T")[0];
+			await markAsSent(this.app, file, today);
 
 			new Notice(`✅ Saved to Supernote:\n${outputFilename}`, 5000);
 		} catch (err) {
