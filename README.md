@@ -12,10 +12,34 @@ This is the companion to the Supernote → Obsidian OCR workflow — completing 
 - Strips YAML frontmatter by default (toggle in settings)
 - Renders headings, paragraphs, lists, blockquotes, code blocks, and horizontal rules
 - Resolves `[[wikilinks]]` to their display text (no broken links in the PDF)
-- Three ways to trigger export:
+- Four ways to trigger export:
   - **Command palette** → `Send to Supernote`
   - **Right-click** a note in the file explorer
   - **Three-dot menu** inside an open note
+  - **Frontmatter checkbox** — see below
+
+---
+
+## Auto-send via frontmatter checkbox
+
+Instead of triggering export manually, you can mark notes for sync declaratively:
+
+1. Add `send_to_supernote: true` to a note's frontmatter (Properties panel or YAML).
+2. As soon as it's checked, the note is exported automatically — no menu needed.
+3. The checkbox **stays checked** afterward. Editing the note later won't re-trigger a send; toggle it off and back on, or use the manual "Re-send to Supernote" option, to send again.
+
+This is separate from `sent_to_supernote`, which the plugin writes automatically as a read-only history stamp (the date it was last sent) — don't edit that one by hand.
+
+### Syncing a whole folder
+
+If you have a batch of notes already marked `send_to_supernote: true` (e.g. after importing a folder), you don't need to open each one:
+
+- **Command palette** → `Sync marked notes to Supernote` — scans the whole vault.
+- **Right-click a folder** in the file explorer → `Sync marked notes in this folder` — scans just that folder (recursively).
+
+Both skip notes that were already sent and haven't changed since, so re-running them is safe.
+
+Auto-send can be turned off in **Settings → Send to Supernote → Auto-send on checkbox** if you'd rather only use the bulk sync commands.
 
 ---
 

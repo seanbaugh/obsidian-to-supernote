@@ -1,5 +1,6 @@
 import {
 	App,
+	CachedMetadata,
 	Editor,
 	MarkdownView,
 	Menu,
@@ -9,6 +10,7 @@ import {
 	PluginSettingTab,
 	Setting,
 	TFile,
+	TFolder,
 	TAbstractFile,
 } from "obsidian";
 import { marked, type Token } from "marked";
@@ -22,12 +24,19 @@ interface SupernoteExportSettings {
 	supernoteFolder: string;
 	openAfterExport: boolean;
 	includeYamlFrontmatter: boolean;
+	autoSendEnabled: boolean;
+	// Internal bookkeeping (not shown in settings UI): file path -> mtime at
+	// the moment it was last successfully exported. Used to detect whether a
+	// marked note has changed since its last export.
+	lastExportedMtimes: Record<string, number>;
 }
 
 const DEFAULT_SETTINGS: SupernoteExportSettings = {
 	supernoteFolder: "",
 	openAfterExport: false,
 	includeYamlFrontmatter: false,
+	autoSendEnabled: true,
+	lastExportedMtimes: {},
 };
 
 // ─── PDF Generator ───────────────────────────────────────────────────────────
@@ -37,6 +46,34 @@ const DEFAULT_SETTINGS: SupernoteExportSettings = {
  */
 function stripFrontmatter(content: string): string {
 	return content.replace(/^---[\s\S]*?---\n?/, "");
+}
+
+/**
+ * Sanitizes a note title for use as a Supernote-compatible filename,
+ * keeping only letters, numbers, spaces, and hyphens.
+ */
+function sanitizeFilename(title: string): string {
+	const cleaned = title.replace(/[^a-zA-Z0-9 -]/g, "").trim();
+	return cleaned || "Untitled";
+}
+
+/**
+ * Strips inline markdown/Obsidian syntax down to plain readable text.
+ * Removes images and embeds entirely (their long file/data-URI references
+ * aren't useful in a PDF) rather than leaving the raw syntax behind.
+ */
+function plainTextFromMarkdown(text: string): string {
+	return text
+		// Obsidian image/file embeds: ![[image.png]], ![[image.png|300]]
+		.replace(/!\[\[[^\]]+\]\]/g, "")
+		// Markdown images: ![alt](url) — drop the url, keep alt text if any
+		.replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
+		.replace(/\*\*(.*?)\*\*/g, "$1")
+		.replace(/\*(.*?)\*/g, "$1")
+		.replace(/`(.*?)`/g, "$1")
+		.replace(/\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g, (_, link, alias) => alias ?? link)
+		.replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+		.trim();
 }
 
 /**
@@ -100,23 +137,16 @@ async function markdownToPdf(markdownContent: string): Promise<Uint8Array> {
 				break;
 			}
 			case "paragraph": {
-				// Strip inline markdown for plain rendering
-				const plain = token.text.replace(/\*\*(.*?)\*\*/g, "$1")
-					.replace(/\*(.*?)\*/g, "$1")
-					.replace(/`(.*?)`/g, "$1")
-					.replace(/\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g, (_, link, alias) => alias ?? link)
-					.replace(/\[([^\]]+)\]\([^)]+\)/g, "$1");
+				const plain = plainTextFromMarkdown(token.text);
+				if (plain === "") break; // image-only paragraph — nothing left to render
 				addWrappedText(plain, 11, "normal", 5.5, 3);
 				break;
 			}
 			case "list": {
 				for (const item of token.items) {
 					const bullet = token.ordered ? "" : "• "; // numbered handled below
-					const plain = item.text.replace(/\*\*(.*?)\*\*/g, "$1")
-						.replace(/\*(.*?)\*/g, "$1")
-						.replace(/`(.*?)`/g, "$1")
-						.replace(/\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g, (_, link, alias) => alias ?? link)
-						.replace(/\[([^\]]+)\]\([^)]+\)/g, "$1");
+					const plain = plainTextFromMarkdown(item.text);
+					if (plain === "") continue; // image-only list item — nothing left to render
 					doc.setFontSize(11);
 					doc.setFont("helvetica", "normal");
 					const lines = doc.splitTextToSize(bullet + plain, contentWidth - 6);
@@ -247,16 +277,43 @@ async function markAsSent(app: App, file: TFile, date: string): Promise<void> {
 	});
 }
 
+const SEND_TRIGGER_PROP = "send_to_supernote";
+
+/**
+ * Returns whether the `send_to_supernote` checkbox is set in the given
+ * (already-resolved) frontmatter cache.
+ */
+function getSendTriggerFlag(cache: CachedMetadata | null): boolean {
+	return cache?.frontmatter?.[SEND_TRIGGER_PROP] === true;
+}
+
 // ─── Main Plugin ─────────────────────────────────────────────────────────────
 
 export default class SupernoteExportPlugin extends Plugin {
 	settings: SupernoteExportSettings;
+
+	// Tracks each file's last-observed `send_to_supernote` value so the
+	// auto-send listener can detect a false/absent -> true transition rather
+	// than re-firing on every edit while the checkbox stays true.
+	private lastKnownTriggerFlag = new Map<string, boolean>();
+	// Guards against overlapping export runs on the same file (e.g. an
+	// auto-trigger firing while a bulk sync is mid-flight on that file).
+	private pendingExports = new Set<string>();
 
 	async onload() {
 		await this.loadSettings();
 
 		// Settings tab
 		this.addSettingTab(new SupernoteSettingTab(this.app, this));
+
+		// Seed the trigger-flag baseline once the vault is ready, so
+		// pre-existing `true` values don't look like new transitions.
+		this.app.workspace.onLayoutReady(() => {
+			for (const file of this.app.vault.getMarkdownFiles()) {
+				const cache = this.app.metadataCache.getFileCache(file);
+				this.lastKnownTriggerFlag.set(file.path, getSendTriggerFlag(cache));
+			}
+		});
 
 		// ── Command palette ──────────────────────────────────────────────────
 		this.addCommand({
@@ -271,6 +328,28 @@ export default class SupernoteExportPlugin extends Plugin {
 				return false;
 			},
 		});
+
+		this.addCommand({
+			id: "sync-marked-notes-to-supernote",
+			name: "Sync marked notes to Supernote",
+			callback: () => this.syncMarkedNotes(this.app.vault.getMarkdownFiles()),
+		});
+
+		// ── Auto-send on checkbox toggle ─────────────────────────────────────
+		this.registerEvent(
+			this.app.metadataCache.on("changed", (file, _data, cache) => {
+				if (!(file instanceof TFile) || file.extension !== "md") return;
+				if (this.pendingExports.has(file.path)) return;
+
+				const current = getSendTriggerFlag(cache);
+				const prev = this.lastKnownTriggerFlag.get(file.path) ?? false;
+				this.lastKnownTriggerFlag.set(file.path, current);
+
+				if (current && !prev && this.settings.autoSendEnabled) {
+					this.autoExport(file);
+				}
+			})
+		);
 
 		// ── Editor three-dot menu ────────────────────────────────────────────
 		this.registerEvent(
@@ -297,6 +376,19 @@ export default class SupernoteExportPlugin extends Plugin {
 							.setTitle(sentDate ? `Re-send to Supernote` : "Send to Supernote")
 							.setIcon("send")
 							.onClick(() => this.exportFile(file));
+					});
+				} else if (file instanceof TFolder) {
+					menu.addItem((item) => {
+						item
+							.setTitle("Sync marked notes in this folder")
+							.setIcon("send")
+							.onClick(() => {
+								const prefix = file.path === "" ? "" : file.path + "/";
+								const candidates = this.app.vault
+									.getMarkdownFiles()
+									.filter((f) => f.path.startsWith(prefix));
+								this.syncMarkedNotes(candidates);
+							});
 					});
 				}
 			})
@@ -331,7 +423,72 @@ export default class SupernoteExportPlugin extends Plugin {
 		await this.doExport(file, destDir);
 	}
 
+	/**
+	 * Export triggered by the `send_to_supernote` frontmatter checkbox
+	 * flipping to true. Unlike `exportFile`, this skips the resend
+	 * confirmation modal since checking the box is itself an explicit
+	 * request to send.
+	 */
+	private async autoExport(file: TFile) {
+		if (!this.settings.supernoteFolder || this.settings.supernoteFolder.trim() === "") {
+			new Notice("⚠️ Send to Supernote: Please set your Supernote folder path in plugin settings.", 5000);
+			return;
+		}
+
+		const destDir = this.settings.supernoteFolder.trim();
+
+		if (!fs.existsSync(destDir)) {
+			new Notice(`⚠️ Send to Supernote: Folder not found:\n${destDir}`, 6000);
+			return;
+		}
+
+		await this.doExport(file, destDir);
+	}
+
+	/**
+	 * Exports every file in `candidates` that has `send_to_supernote: true`
+	 * in its frontmatter, skipping ones already sent and unchanged since
+	 * their last export.
+	 */
+	async syncMarkedNotes(candidates: TFile[]) {
+		if (!this.settings.supernoteFolder || this.settings.supernoteFolder.trim() === "") {
+			new Notice("⚠️ Send to Supernote: Please set your Supernote folder path in plugin settings.", 5000);
+			return;
+		}
+
+		const destDir = this.settings.supernoteFolder.trim();
+
+		if (!fs.existsSync(destDir)) {
+			new Notice(`⚠️ Send to Supernote: Folder not found:\n${destDir}`, 6000);
+			return;
+		}
+
+		const marked = candidates.filter((f) => {
+			const cache = this.app.metadataCache.getFileCache(f);
+			return getSendTriggerFlag(cache);
+		});
+
+		let synced = 0;
+		let skipped = 0;
+
+		for (const file of marked) {
+			const sentDate = getSentDate(this.app, file);
+			const lastExported = this.settings.lastExportedMtimes[file.path] ?? 0;
+			if (sentDate && file.stat.mtime <= lastExported) {
+				skipped++;
+				continue;
+			}
+
+			await this.doExport(file, destDir);
+			synced++;
+		}
+
+		new Notice(`✅ Synced ${synced} note${synced === 1 ? "" : "s"} to Supernote (${skipped} skipped, already up to date)`, 6000);
+	}
+
 	private async doExport(file: TFile, destDir: string) {
+		if (this.pendingExports.has(file.path)) return;
+		this.pendingExports.add(file.path);
 		try {
 			// Read note content
 			let content = await this.app.vault.read(file);
@@ -346,7 +503,7 @@ export default class SupernoteExportPlugin extends Plugin {
 			const pdfBytes = await markdownToPdf(content);
 
 			// Write to Supernote folder
-			const outputFilename = file.basename + ".pdf";
+			const outputFilename = sanitizeFilename(file.basename) + ".pdf";
 			const outputPath = path.join(destDir, outputFilename);
 
 			fs.writeFileSync(outputPath, Buffer.from(pdfBytes));
@@ -355,10 +512,20 @@ export default class SupernoteExportPlugin extends Plugin {
 			const today = new Date().toISOString().split("T")[0];
 			await markAsSent(this.app, file, today);
 
+			// Record the post-export mtime so future "unchanged since last
+			// send" checks aren't tripped up by this export's own write.
+			const updatedStat = await this.app.vault.adapter.stat(file.path);
+			if (updatedStat) {
+				this.settings.lastExportedMtimes[file.path] = updatedStat.mtime;
+				await this.saveSettings();
+			}
+
 			new Notice(`✅ Saved to Supernote:\n${outputFilename}`, 5000);
 		} catch (err) {
 			console.error("[Send to Supernote] Export failed:", err);
 			new Notice(`❌ Export failed: ${err instanceof Error ? err.message : String(err)}`, 7000);
+		} finally {
+			this.pendingExports.delete(file.path);
 		}
 	}
 
@@ -414,6 +581,24 @@ class SupernoteSettingTab extends PluginSettingTab {
 					.setValue(this.plugin.settings.includeYamlFrontmatter)
 					.onChange(async (value) => {
 						this.plugin.settings.includeYamlFrontmatter = value;
+						await this.plugin.saveSettings();
+					})
+			);
+
+		new Setting(containerEl)
+			.setName("Auto-send on checkbox")
+			.setDesc(
+				"When enabled, setting the `send_to_supernote` frontmatter property to true automatically " +
+				"exports the note — no need to use the menu. The property stays checked afterward, so " +
+				"editing the note won't re-trigger a send; toggle it off and back on (or use the manual " +
+				"Re-send option) to send again. Turning this off disables auto-send but the " +
+				"\"Sync marked notes to Supernote\" command and folder right-click option still work."
+			)
+			.addToggle((toggle) =>
+				toggle
+					.setValue(this.plugin.settings.autoSendEnabled)
+					.onChange(async (value) => {
+						this.plugin.settings.autoSendEnabled = value;
 						await this.plugin.saveSettings();
 					})
 			);
