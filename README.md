@@ -86,8 +86,11 @@ Open any note and use one of:
 | Command palette | `Cmd+P` → type `Send to Supernote` |
 | Right-click | Right-click the note in the file explorer |
 | Editor menu | Click `⋯` in the top-right of an open note |
+| Frontmatter checkbox | Set `send_to_supernote: true` in the note's Properties |
 
-The PDF is saved as `<note name>.pdf` in your configured Supernote folder. If Supernote's sync client is running, it will appear on your device automatically.
+For bulk sends, see [Auto-send via frontmatter checkbox](#auto-send-via-frontmatter-checkbox) above.
+
+The PDF is saved as `<sanitized note name>.pdf` in your configured Supernote folder — the title is stripped down to letters, numbers, spaces, and hyphens so Supernote doesn't choke on special characters (e.g. `Q&A: Notes (v2)!` → `QA Notes v2.pdf`). If Supernote's sync client is running, it will appear on your device automatically.
 
 ---
 
@@ -97,6 +100,7 @@ The PDF is saved as `<note name>.pdf` in your configured Supernote folder. If Su
 |---|---|---|
 | Supernote sync folder | *(empty)* | Full local path to your Supernote sync folder |
 | Include YAML frontmatter | Off | Include or strip the `---` frontmatter block |
+| Auto-send on checkbox | On | Auto-export when `send_to_supernote: true` is set in frontmatter. Turn off to require the manual bulk sync commands instead |
 
 ---
 
@@ -115,3 +119,5 @@ Then reload Obsidian (or use the **Reload app without saving** command).
 The PDF uses clean, unstyled output — Helvetica for body text, Courier for code blocks. It does not attempt to match your Obsidian theme. Obsidian callout syntax (`> [!note]`) is rendered as a plain blockquote.
 
 Wikilinks (`[[Note Name]]` or `[[Note Name|Alias]]`) are rendered as their display text, since hyperlinks to Obsidian notes wouldn't be meaningful in a PDF on Supernote.
+
+Images and embeds (`![[image.png]]`, `![alt](url)`) are stripped from the rendered PDF entirely — their file paths or data URIs aren't meaningful in a text PDF, so they're dropped rather than shown as raw text.
